@@ -48,7 +48,8 @@ def save_learning_log(topic: str, content: str) -> str:
 def make_quiz(lecture: int) -> str:
     """指定した回の用語から1つを選び、確認問題と答えを返す。
 
-    「第2回の確認問題を出して」のように、復習用の問題を求められたときに使う。
+    lectureは用語集に登録された講義回。戻り値はquestionとanswerを含むJSON文字列。
+    対象の用語がない場合は、その旨を示す文字列を返す。
     """
     terms = [entry for entry in load_glossary() if entry["lecture"] == lecture]
     if not terms:
@@ -61,6 +62,51 @@ def make_quiz(lecture: int) -> str:
         },
         ensure_ascii=False,
     )
+
+
+def _available_quiz_lectures() -> list[int]:
+    return sorted({
+        entry["lecture"]
+        for entry in load_glossary()
+        if type(entry.get("lecture")) is int and entry["lecture"] > 0
+    })
+
+
+def _mcp_quiz_error_message(lecture: object, available: list[int]) -> str:
+    available_text = ", ".join(str(value) for value in available) or "なし（用語集に講義回がありません）"
+    input_text = repr(lecture)
+    if len(input_text) > 80:
+        input_text = input_text[:77] + "..."
+    if type(lecture) is not int:
+        return (
+            f"講義回は整数で指定してください。入力値: {input_text}。"
+            f"有効な講義回: {available_text}。整数の講義回を指定してください。"
+        )
+    if lecture < 1:
+        return (
+            f"講義回は1以上である必要があります。入力値: {lecture}。"
+            f"有効な講義回: {available_text}。一覧の回を指定してください。"
+        )
+    return (
+        f"講義回 {lecture} は用語集にありません。入力値: {lecture}。"
+        f"有効な講義回: {available_text}。回を勝手に置き換えず、利用者に確認してください。"
+    )
+
+
+def make_quiz_mcp(lecture: int) -> str:
+    """MCP用の確認問題生成。lectureは用語集にある正の整数です。
+
+    成功時はquestionとanswerを含むJSON文字列を返します。型・範囲・存在しない回は
+    MCP tool errorとして原因、入力値、有効な講義回と修正方法をモデルへ返します。
+    """
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    available = _available_quiz_lectures()
+    if type(lecture) is not int:
+        raise ToolError(_mcp_quiz_error_message(lecture, available))
+    if lecture < 1 or lecture not in available:
+        raise ToolError(_mcp_quiz_error_message(lecture, available))
+    return make_quiz(lecture)
 
 
 def _normalize(text: str) -> str:
@@ -113,9 +159,10 @@ def search_glossary(query: str) -> str:
 
 
 def get_lecture_summary(lecture: int) -> str:
-    """指定した回（1始まりの整数）の講義の要点を返す。
+    """正の整数で指定された回の講義要点を返す。
 
-    「第3回では何を学ぶ？」のように、回の内容や関係を聞かれたときに使う。
+    戻り値は要点本文です。対象ファイルがない場合は、入力回と利用可能なファイルを
+    示す案内文を返します。回の内容や関係を質問された場合に使用します。
     """
     path = DATA_DIR / "lectures" / f"{lecture:02d}.md"
     if not path.exists():
