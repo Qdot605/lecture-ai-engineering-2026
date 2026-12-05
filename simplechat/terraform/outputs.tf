@@ -52,3 +52,19 @@ output "cloudfront_distribution_id" {
   description = "CloudFront ディストリビューション ID（キャッシュ削除などに使う）"
   value       = aws_cloudfront_distribution.website.id
 }
+
+
+output "latest_published_version" {
+  description = "最新の公開済みLambdaバージョン"
+  value       = aws_lambda_function.chat.version
+}
+
+output "live_alias_version" {
+  description = "live Aliasの主バージョン"
+  value       = aws_lambda_alias.live.function_version
+}
+
+output "live_alias_name" {
+  description = "リリース管理用のLambda Alias"
+  value       = aws_lambda_alias.live.name
+}

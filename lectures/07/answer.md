@@ -137,7 +137,7 @@
 
 <!-- 基礎・実装・発展1・発展2の順に進め、できたところまで書いて提出します。 -->
 
-- どこまで進んだか：発展1 / 発展2
+- どこまで進んだか：発展2（2-1完了、2-2未着手）
 - やったこと：
 
      Terraformを用いたAWSへのチャットアプリケーションのデプロイに加え、Nova LiteからNova Microへのモデル変更を実施した。
@@ -849,12 +849,565 @@
 <!-- 発展2 まで進んだら書きます。plan やログは、必要な部分を貼り付けてかまいません（アカウント ID・メールアドレスは伏せます。plan は STEP 3 の手順 5 のコマンドの結果から貼ります）。 -->
 
 - 2-1 判断の基準（Green を出す前に決めたもの）：
+
+     実装課題において、正常動作率が100%であってもLLMの回答品質が劣化することを確認した。そのため、システムの正常性、応答性能、回答品質、Evidenceの十分性を分離して評価することとした。
+
+     | ID | 評価項目 | 合格基準 |
+     |---|---|---|
+     | AC-01 | 構成変更 | 意図しないリソース変更・削除がないこと |
+     | AC-02 | 正常動作 | 正常系のエラーが0件であること |
+     | AC-03 | 応答性能 | Greenの平均Lambda DurationがBlueの2倍以下であること |
+     | AC-04 | 回答の正確性 | 重大な事実誤認が0件であること |
+     | AC-05 | 回答の完全性 | 意味的に未完結な回答が0件であること |
+     | AC-06 | Evidenceの十分性 | Greenの評価対象が3件以上あり、必須評価質問を確認できていること |
+
+     必須評価質問には、実装課題で使用した以下の4問を使用する。
+
+     | ID | 質問 | 評価目的 |
+     |---|---|---|
+     | Q01 | Hello | 基本動作 |
+     | Q02 | AWS Lambdaとは何ですか？3文で説明してください。 | 技術知識・指示遵守 |
+     | Q03 | Open Loop検証とClosed Loop検証の違いを説明してください。 | 専門知識・回答の完全性 |
+     | Q04 | 桃太郎の話を3行で教えてください。 | 一般知識・指示遵守 |
+
+     推論費用、トークン使用量、実際のトラフィック配分、切り戻し時間は参考指標として記録する。
+
+     すべての必須合格条件を満たした場合はGreenへの切り替えを可能とし、重大な品質劣化が確認された場合はBlueへ切り戻す。
+
+     評価対象が不足する場合は判定を保留し、追加評価を行う。ただし、重大な品質劣化が確認された場合は、評価件数が十分に集まる前でも切り戻すこととする。
+
+     なお、今回の基準は講義の演習を目的としたものであり、実際の商用サービスの品質保証に十分な評価規模ではない。
+
 - 2-1 Green の変更：
+
+     Blueにはus.amazon.nova-lite-v1:0、Greenにはus.amazon.nova-micro-v1:0を使用した。
+
+     Lambdaのコード、メモリサイズ、生成設定などは変更せず、モデルIDのみを変更した。
+
+     実装課題ではNova Microへの変更によって推論費用を約47.7%削減できた一方で、専門的な技術概念や一般知識への回答に重大な品質劣化が観測された。
+
+     今回は既知の品質劣化を検出できるリリース判定基準の適用と、LambdaのバージョンおよびAliasを利用した安全な切り戻しを学ぶことを目的として、同じモデル変更を採用した。
+
+     | 項目 | Blue | Green |
+     |---|---|---|
+     | Version | 1 | 2 |
+     | モデル | Nova Lite | Nova Micro |
+     | Runtime | Python 3.14 | Python 3.14 |
+     | メモリサイズ | 128 MB | 128 MB |
+     | maxTokens | 512 | 512 |
+     | temperature | 0.7 | 0.7 |
+     | topP | 0.9 | 0.9 |
+     | カナリア配分 | 90% | 10% |
+
+     事前に品質劣化が確認されているCandidateであるため、実際の商用サービスではカナリアリリース前に却下すべきである。今回は個人の演習環境に限定してリリース制御の検証を行った。
+
 - 2-1 各段階の plan の最後の行（エイリアス化・カナリア・切り替え・切り戻し）：
+
+     #### ① エイリアス化
+
+     Lambdaのpublishを有効化し、公開済みバージョンを参照するlive Aliasを作成した。
+
+     変更対象ファイル：
+
+     - simplechat/terraform/lambda.tf
+     - simplechat/terraform/lambda_alias.tf（新規作成）
+     - simplechat/terraform/api_gateway.tf
+     - simplechat/terraform/variables.tf
+     - simplechat/terraform/outputs.tf
+
+     API GatewayのIntegration URIをLambda本体からlive Aliasのinvoke_arnへ変更した。また、Lambdaの呼び出し権限にAliasのqualifierを追加した。
+
+     既存のAPI Gateway DeploymentにはIntegration URIの変更を検出する仕組みが実装されていたため、これを活用した。さらに、呼び出し権限の作成をDeploymentの依存関係に追加し、呼び出し権限の置き換えにはcreate_before_destroyを設定した。
+
+     planの結果：
+
+     ```text
+     Plan: 3 to add, 3 to change, 2 to destroy.
+     ```
+
+     | リソース | 変更内容 |
+     |---|---|
+     | aws_lambda_alias.live | 新規作成 |
+     | aws_lambda_function.chat | publishの有効化 |
+     | aws_api_gateway_integration.chat_post | Aliasへの接続変更 |
+     | aws_lambda_permission.api_gateway | 置き換え |
+     | aws_api_gateway_deployment.chatbot | 置き換え |
+     | aws_api_gateway_stage.prod | Deployment IDの更新 |
+
+     applyの結果：
+
+     ```text
+     Apply complete! Resources: 3 added, 3 changed, 2 destroyed.
+     Apply exit code: 0
+     ```
+
+     BlueとしてVersion 1が公開され、live AliasがVersion 1を参照していることを確認した。
+
+     LambdaをAlias経由で直接呼び出し、以下の結果を得た。
+
+     ```text
+     Expected version: 1
+     Executed version: 1
+     Invoke status: 200
+     Application status: 200
+     Success: True
+
+     PASS: Blue version is serving through live alias
+     ```
+
+     また、ブラウザ経由でAWS Lambdaについて質問し、回答が正常に表示されることを確認した。
+
+     CloudWatch Logsにおいても公開済みVersion 1とNova Liteが使用されていることを確認した。
+
+     ```text
+     Using model: us.amazon.nova-lite-v1:0
+     ```
+
+     最終確認：
+
+     ```text
+     No changes. Your infrastructure matches the configuration.
+     Exit code: 0
+     ```
+
+     #### ② カナリアリリース
+
+     安定版のバージョン番号を明示的に固定するため、terraform.tfvarsを以下のように変更した。
+
+     ```hcl
+     model_id = "us.amazon.nova-micro-v1:0"
+     stable_version = "1"
+     canary_weight = 0.1
+     ```
+
+     planの結果：
+
+     ```text
+     Plan: 0 to add, 2 to change, 0 to destroy.
+     ```
+
+     変更対象：
+
+     - aws_lambda_function.chat
+     - aws_lambda_alias.live
+
+     API Gateway、Cognito、CloudFront、S3などの変更は発生しなかった。
+
+     GreenとしてVersion 2が公開され、Aliasの設定が以下になっていることを確認した。
+
+     ```json
+     {
+     "Name": "live",
+     "FunctionVersion": "1",
+     "RoutingConfig": {
+     "AdditionalVersionWeights": {
+          "2": 0.1
+     }
+     }
+     }
+     ```
+
+     #### ③ 全面切り替え
+
+     リリース判定自体はNo-Goであったが、講義における切り替え操作の検証を目的として、一時的にGreenへ全面切り替えを行った。
+
+     ```hcl
+     model_id = "us.amazon.nova-micro-v1:0"
+     stable_version = "2"
+     canary_weight = 0
+     ```
+
+     planの結果：
+
+     ```text
+     Plan: 0 to add, 1 to change, 0 to destroy.
+     ```
+
+     変更対象：
+
+     ```text
+     aws_lambda_alias.live
+     ```
+
+     変更内容：
+
+     ```text
+     function_version = "1" -> "2"
+     ```
+
+     AdditionalVersionWeightsは削除された。
+
+     applyの結果：
+
+     ```text
+     Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
+     Apply exit code: 0
+     ```
+
+     Aliasの設定：
+
+     ```json
+     {
+     "Name": "live",
+     "FunctionVersion": "2",
+     "RoutingConfig": null
+     }
+     ```
+
+     Alias経由で4回のリクエストを実行し、すべてVersion 2が使用されることを確認した。
+
+     | 評価項目 | 結果 |
+     |---|---:|
+     | リクエスト数 | 4 |
+     | Blue | 0 |
+     | Green | 4 |
+     | 機能正常件数 | 4 |
+     | 機能エラー | 0 |
+
+     ただし、回答品質についてはOL／CL検証の定義誤りと回答打ち切り、桃太郎の登場人物の誤りが再び確認された。
+
+     #### ④ 切り戻し
+
+     公開済みVersion 1を再利用するため、model_idは変更せず、Aliasの主バージョンのみを変更した。
+
+     ```hcl
+     model_id = "us.amazon.nova-micro-v1:0"
+     stable_version = "1"
+     canary_weight = 0
+     ```
+
+     planの結果：
+
+     ```text
+     Plan: 0 to add, 1 to change, 0 to destroy.
+     ```
+
+     変更対象：
+
+     ```text
+     aws_lambda_alias.live
+     ```
+
+     変更内容：
+
+     ```text
+     function_version = "2" -> "1"
+     ```
+
+     applyの結果：
+
+     ```text
+     Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
+     Apply exit code: 0
+     ```
+
+     切り戻し後にAlias経由でLambdaを直接呼び出し、Version 1が正常に動作することを確認した。
+
+     CloudWatch Logs：
+
+     ```text
+     Using model: us.amazon.nova-lite-v1:0
+     ```
+
+     Terraform構成と実環境の差分がないことも確認した。
+
+     ```text
+     No changes. Your infrastructure matches the configuration.
+     Exit code: 0
+     ```
+
+     #### 各段階のplan比較
+
+     | フェーズ | Add | Change | Destroy |
+     |---|---:|---:|---:|
+     | エイリアス化 | 3 | 3 | 2 |
+     | カナリアリリース | 0 | 2 | 0 |
+     | 全面切り替え | 0 | 1 | 0 |
+     | 切り戻し | 0 | 1 | 0 |
+
+     初回のエイリアス化以降は、API Gatewayなどの再デプロイを伴わずにリリース対象を変更できた。
+
 - 2-1 カナリアの結果（バージョンごとの回数、ログで見た違い）：
+
+     live Alias経由で30回のリクエストを実行した。
+
+     AIを活用してPythonの評価スクリプトを作成し、各リクエストについて以下の情報を保存した。
+
+     - テストID、質問ID
+     - ExecutedVersion
+     - Lambda Invoke StatusCode
+     - Application statusCode
+     - successフラグ
+     - クライアント側の実行時間
+     - LLMの回答全文
+     - 実行日時
+     - 機能面のPASS／FAIL
+
+     また、評価期間のCloudWatch Logsを取得し、Lambdaの実行時間、トークン使用量、停止理由を集計した。
+
+     Using model、Bedrock response、REPORTがそれぞれ30件取得できていることを確認した。
+
+     #### ① トラフィック配分と正常動作率
+
+     | 評価項目 | Blue | Green |
+     |---|---:|---:|
+     | Version | 1 | 2 |
+     | 設定配分 | 90% | 10% |
+     | 実行回数 | 28 | 2 |
+     | 実測配分 | 93.33% | 6.67% |
+     | 正常動作件数 | 28 | 2 |
+     | エラー件数 | 0 | 0 |
+     | 機能正常率 | 100% | 100% |
+
+     設定配分と実測配分には差があったが、少数試行における確率的なばらつきと考えられる。
+
+     Greenへの振り分け確率を10%とし、各リクエストが独立であると仮定すると、30回のリクエストにおいてGreenが3件以上実行される確率は約58.9%である。
+
+     このことから、期待件数を確保できることと、所定の確率で必要な評価件数を確保できることは異なると理解した。
+
+     #### ② 実行性能とトークン使用量
+
+     | 評価項目 | Blue | Green |
+     |---|---:|---:|
+     | 平均クライアント応答時間 | 2.388秒 | 4.230秒 |
+     | 平均Lambda Duration | 1299.23 ms | 2706.37 ms |
+     | Warm時の平均Duration | 1253.95 ms | 2422.83 ms |
+     | コールドスタート件数 | 1 | 1 |
+     | 入力トークン合計 | 273 | 28 |
+     | 出力トークン合計 | 4770 | 586 |
+     | 平均出力トークン数 | 170.36 | 293.00 |
+     | stopReason: end_turn | 22 | 1 |
+     | stopReason: max_tokens | 6 | 1 |
+
+     Greenの平均Lambda DurationはBlueの約2.08倍となり、事前に定義した許容上限である2倍を超過した。
+
+     ただし、Greenのサンプル数は2件しかなく、質問構成、コールドスタート比率、出力トークン数が異なるため、モデル自体の応答性能が劣化したと断定することはできない。
+
+     #### ③ 回答品質
+
+     Greenで実行された質問はQ02とQ03であった。
+
+     Q02についてはAWS Lambdaをサーバーレスコンピューティングサービスとして概ね正確に説明しており、3文という指示にも従っていた。
+
+     一方、Q03ではOpen Loop検証を固定されたテストケース、Closed Loop検証を動的に生成されるテストケースとして説明していた。
+
+     本来の違いは、システムの出力や行動結果が後続の入力や環境状態にフィードバックされるか否かであり、テストケースの固定・動的生成とは異なる。
+
+     したがって、単なる表現上の問題ではなく、技術概念の定義そのものに重大な誤りがあると判定した。
+
+     さらに、回答が途中で終了しており、CloudWatch Logsから以下を確認した。
+
+     ```text
+     stopReason: max_tokens
+     outputTokens: 512
+     ```
+
+     このため、回答の正確性と完全性の両方を不合格とした。
+
+     #### ④ Blueの品質に関する追加の気づき
+
+     BlueについてもQ03の6件すべてがmax_tokensに到達していた。また、Open Loop検証とClosed Loop検証を個別検証と全体検証の違いとして説明する事例や、桃太郎の物語に関する事実誤認が観測された。
+
+     したがって、Blueは現在採用している安定版ではあるが、すべての品質要求を満たすことが保証されたバージョンではない。
+
+     切り戻しとは既知の状態への復帰であり、品質要求を完全に満たす状態への復帰とは限らないことを理解した。
+
 - 2-1 切り替えたか、切り戻したか、その理由：
+
+     #### ① リリース判定
+
+     | ID | 評価項目 | 結果 | 判定 |
+     |---|---|---|---|
+     | AC-01 | 構成変更 | 意図しない変更なし | PASS |
+     | AC-02 | 正常動作 | エラー0件 | PASS |
+     | AC-03 | 応答性能 | Blueの2.08倍 | FAIL |
+     | AC-04 | 回答の正確性 | OL／CLの定義誤り | FAIL |
+     | AC-05 | 回答の完全性 | 回答打ち切り | FAIL |
+     | AC-06 | Evidenceの十分性 | Green 2件、Q01・Q04未評価 | INSUFFICIENT EVIDENCE |
+
+     最終判定：NO-GO
+
+     機能正常率は100%であったが、応答性能の基準超過および重大な回答品質の問題が確認されたため、Greenの全面リリースは承認しなかった。
+
+     Greenの評価件数は事前基準を満たしていなかったが、重大な品質劣化が確認された場合は評価途中でも切り戻すという事前ルールを適用した。
+
+     このことから、リリースを承認するために必要なEvidenceと、リリースを却下するために必要なEvidenceは必ずしも同じではないと考えた。
+
+     #### ② 演習としての切り替えと切り戻し
+
+     品質上のリリース判定とは分離して、講義の操作検証を目的として一時的にGreenへ全面切り替えを行った。
+
+     4問を実行した結果、すべてVersion 2へ振り分けられ、機能面では4件とも正常に動作した。
+
+     しかし、Q03ではOL／CLの定義誤りと回答打ち切りが再現した。また、Q04では桃太郎の仲間を犬、猪、キジと説明し、3行という指示にも従っていなかった。
+
+     これらの結果は、カナリア評価で下したNo-Go判断を支持する追加Evidenceとなった。
+
+     その後、Aliasの主バージョンをVersion 1へ戻した。
+
+     最終的なサービス状態はBlue 100%、Green 0%である。
+
 - 2-1 切り戻しにかかった時間：
+
+     AIを活用して切り戻し時間計測用のPythonスクリプトを作成した。
+
+     Apply前にはterraform show -jsonを使用して、変更対象がlive Aliasのみであること、新規作成や削除がないこと、復元先がBlueであることを確認した。
+
+     さらに、人間が明示的にyesと入力した場合のみApplyを実行する構成とした。
+
+     計測結果：
+
+     | 評価項目 | 実測値 |
+     |---|---:|
+     | Aliasリソース自体の更新時間 | 1秒 |
+     | Terraform Apply Duration | 17.471秒 |
+     | Alias Recovery Time | 18.470秒 |
+     | Service Recovery Time | 22.537秒 |
+
+     ```json
+     {
+     "blue_version": "1",
+     "executed_version": "1",
+     "application_status": 200,
+     "success": true,
+     "apply_duration_seconds": 17.471,
+     "alias_recovery_seconds": 18.47,
+     "service_recovery_seconds": 22.537,
+     "passed": true
+     }
+     ```
+
+     計測結果から、Aliasリソース自体の更新時間とTerraformの運用処理全体の時間は異なることが分かった。
+
+     また、設定の復元完了だけでなく、実際に旧バージョンが正常応答することを確認して復帰判定を行うことが重要であると考えた。
+
+     なお、今回のService Recovery TimeはTerraform Apply開始からAlias経由のLambdaの正常応答確認までの時間である。障害検知、判断、Plan作成、承認、ブラウザ経由のEnd-to-End確認に要する時間は含まれていない。
+
+     #### 切り戻し後の構成
+
+     | 項目 | 結果 |
+     |---|---|
+     | Latest configured model | us.amazon.nova-micro-v1:0 |
+     | Live alias version | 1 |
+     | Actual live model | us.amazon.nova-lite-v1:0 |
+
+     最新の開発状態はNova Microのままであるが、実際のサービスにはNova Liteが使用されている。
+
+     これにより、DeploymentとReleaseを分離して管理できることを確認した。
+
 - 2-1 Terraform を通さずに切り戻したときの plan と、どちらにそろえたか：
+
+     構成ドリフトの検出を検証するため、Terraformを経由せず、AWS CLIのupdate-aliasを使用してlive Aliasの参照先をVersion 1からVersion 2に変更した。
+
+     変更前の状態：
+
+     ```json
+     {
+     "Name": "live",
+     "FunctionVersion": "1",
+     "RoutingConfig": null
+     }
+     ```
+
+     AWS CLIによる直接変更後：
+
+     ```json
+     {
+     "Name": "live",
+     "FunctionVersion": "2",
+     "RoutingConfig": null
+     }
+     ```
+
+     この時点で、Terraformの設定ファイル、Stateに保存されたOutput、AWS実環境を比較した。
+
+     ```text
+     === Terraform state output ===
+     1
+
+     === Actual AWS alias version ===
+     2
+
+     === Desired configuration ===
+     24:stable_version = "1"
+     ```
+
+     TerraformのStateとAWS実環境が乖離していることを確認した。
+
+     terraform plan -detailed-exitcodeを実行した結果：
+
+     ```text
+     # aws_lambda_alias.live will be updated in-place
+
+     ~ function_version = "2" -> "1"
+
+     Plan: 0 to add, 1 to change, 0 to destroy.
+
+     Plan exit code: 2
+     ```
+
+     Exit code 2によって構成差分が存在することを確認した。
+
+     ドリフト解消方法として、以下の2つを比較した。
+
+     1. AWS実環境をTerraformの定義に合わせる。
+     2. Terraformの定義をAWS実環境に合わせる。
+
+     今回はGreenが品質上No-Goであったため、1を採用した。
+
+     Terraform Applyの結果：
+
+     ```text
+     Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
+     Apply exit code: 0
+     ```
+
+     Aliasリソースの更新は2秒で完了した。
+
+     復元後のAlias：
+
+     ```json
+     {
+     "Name": "live",
+     "FunctionVersion": "1",
+     "RoutingConfig": null
+     }
+     ```
+
+     さらに、4つの必須評価質問をAlias経由で実行した。
+
+     | 評価項目 | 結果 |
+     |---|---:|
+     | リクエスト数 | 4 |
+     | Version 1 | 4 |
+     | Version 2 | 0 |
+     | 機能正常件数 | 4 |
+     | 機能エラー | 0 |
+     | 平均クライアント応答時間 | 2.228秒 |
+
+     最後に再度terraform plan -detailed-exitcodeを実行した。
+
+     ```text
+     No changes. Your infrastructure matches the configuration.
+     Exit code: 0
+     ```
+
+     以上から、構成ドリフトを検出し、Terraformで定義されたあるべき状態に復元できることを確認した。
+
+     ただし、復元後の4件については機能面の正常性と実行バージョンを確認したものであり、回答品質の再評価までは行っていない。
+
+     #### 発展2-1を通じた考察
+
+     Lambdaのバージョン管理とAliasを利用することで、DeploymentとReleaseを分離し、モデルの公開とユーザーへの提供を独立して制御できることを理解した。
+
+     また、IaCによる構成管理、リリース判定基準の事前定義、実行時Evidenceの収集、切り戻し、構成ドリフトの検出・解消という一連の運用プロセスを実践できた。
+
+     特にLLMアプリケーションでは、HTTPステータスや処理時間などの従来型システムの指標だけでは品質を保証できず、回答内容の正確性や完全性をリリース判定に含める必要があると考えた。
+
+     一方で、少数サンプルによる性能比較には限界があり、今後は質問別の評価件数、コールドスタート、出力トークン数などの条件を統制した評価も必要である。
+
+     今回はAIを利用してTerraformの変更案、評価スクリプト、切り戻し時間計測スクリプトを作成したが、各段階のPlanレビュー、Applyの承認、実行結果の確認、最終的なリリース判定は人間が行う手順とした。
+
 - 2-2 使った AI と、指示（貼り付け）：
 - 2-2 ① デプロイの報告と、自分の判断：
 - 2-2 ② カナリアの状況の報告と、自分の判断：

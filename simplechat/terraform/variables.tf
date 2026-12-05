@@ -71,3 +71,29 @@ variable "log_retention_days" {
   type        = number
   default     = 7
 }
+
+
+# Lambda release management
+variable "stable_version" {
+  description = "安定版のLambdaバージョン番号。初回公開時はnull"
+  type        = string
+  default     = null
+
+  validation {
+    condition = var.stable_version == null ? true : can(
+      regex("^[1-9][0-9]*$", var.stable_version)
+    )
+    error_message = "stable_version must be a published version number."
+  }
+}
+
+variable "canary_weight" {
+  description = "最新バージョンへ配分するトラフィックの割合"
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.canary_weight >= 0 && var.canary_weight < 1
+    error_message = "canary_weight must be between 0 and 1 (exclusive of 1)."
+  }
+}
