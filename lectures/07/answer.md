@@ -137,7 +137,7 @@
 
 <!-- 基礎・実装・発展1・発展2の順に進め、できたところまで書いて提出します。 -->
 
-- どこまで進んだか：基礎 / 実装 / 発展1 / 発展2
+- どこまで進んだか：発展1 / 発展2
 - やったこと：
 
      Terraformを用いたAWSへのチャットアプリケーションのデプロイに加え、Nova LiteからNova Microへのモデル変更を実施した。
@@ -455,14 +455,394 @@
 
 ### 発展1 の記録
 
-<!-- 発展1 まで進んだら書きます。API キーは書きません。 -->
-
 - 接続先と、使ったモデル：
+
+     接続先：Google Gemini API
+
+     使用モデル：gemini-3.5-flash-lite
+
+     APIエンドポイント：
+
+     ```text
+     https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent
+     ```
+
+     既存のAmazon Bedrockを利用する実装を維持しながら、MODEL_IDに応じてBedrockとGemini APIを切り替える構成を実装した。
+
+     Lambdaのパッケージング構成を変更しないため、外部ライブラリを追加せず、Python標準ライブラリのurllib.requestを使用した。
+
 - API の仕様（認証・リクエストとレスポンスの形）：
+
+     Gemini APIでは、HTTPSリクエストのx-goog-api-keyヘッダーによって認証を行う。
+
+     BedrockとGemini APIの主なインターフェースの違いを以下に示す。
+
+     | 項目 | Bedrock | Gemini API |
+     |---|---|---|
+     | 認証 | AWS IAM | APIキー |
+     | 会話履歴 | messages | contents |
+     | ユーザーのrole | user | user |
+     | AIのrole | assistant | model |
+     | メッセージ本文 | content[].text | parts[].text |
+     | 生成設定 | inferenceConfig | generationConfig |
+     | 最大出力トークン数 | maxTokens | maxOutputTokens |
+     | 回答取得 | output.message.content | candidates[].content.parts |
+     | トークン使用量 | usage | usageMetadata |
+     | 停止理由 | stopReason | finishReason |
+
+     Gemini APIのリクエスト例：
+
+     ```json
+     {
+     "contents": [
+     {
+          "role": "user",
+          "parts": [
+          {
+               "text": "桃太郎の話を3行で教えてください。"
+          }
+          ]
+     }
+     ],
+     "generationConfig": {
+     "maxOutputTokens": 512,
+     "temperature": 0.7,
+     "topP": 0.9
+     }
+     }
+     ```
+
+     既存アプリケーションで使用しているassistantのroleをGemini APIのmodelに変換し、Gemini APIから取得した回答を既存のレスポンス形式に戻す処理を実装した。
+
+     これにより、フロントエンド、API Gateway、Cognitoの変更を行わず、Lambda内部でLLMの接続先を変更できる構成とした。
+
 - API キーの渡し方：
+
+     APIキーはAWS Secrets Managerに登録した。
+
+     Secret名はsimplechat/gemini-api-keyとし、TerraformではSecretの値そのものではなく、データソースを使用してSecretのARNを参照した。
+
+     Lambdaの環境変数GEMINI_SECRET_ARNにはSecretのARNのみを設定し、APIキーは実行時にSecrets Managerから取得する構成とした。
+
+     また、Lambdaの実行ロールには、指定したSecretのARNに限定したsecretsmanager:GetSecretValue権限を付与した。
+
+     IAMポリシーの概要を以下に示す。アカウントIDとSecret固有の識別子はマスキングしている。
+
+     ```json
+     {
+     "Statement": [
+     {
+          "Action": "secretsmanager:GetSecretValue",
+          "Effect": "Allow",
+          "Resource": "arn:aws:secretsmanager:us-east-1:<ACCOUNT_ID>:secret:simplechat/gemini-api-key-<SUFFIX>"
+     }
+     ],
+     "Version": "2012-10-17"
+     }
+     ```
+
+     APIキーはソースコードやterraform.tfvarsに直接記載せず、Terraformのplanやstateにも値そのものを取り込まない設計とした。
+
+     取得したAPIキーはLambdaの実行環境内でキャッシュし、同一実行環境におけるSecrets Managerへの繰り返しアクセスを抑制する構成とした。
+
 - 観測した失敗と、その原因・修正の根拠：
-- 動作の結果（Lambda のログなど）：
+
+     #### ① StudentロールによるSecret取得の失敗
+
+     SecretへのAPIキー登録後、登録内容の一致を確認するため、StudentロールでGetSecretValueを実行したところ、AccessDeniedExceptionが発生した。
+
+     エラーメッセージから、Studentロールにはsecretsmanager:GetSecretValueを許可するIAMポリシーが付与されていないことを確認した。
+
+     このため、Studentロールの権限を変更するのではなく、Secretの存在確認にはDescribeSecretを使用し、APIキーの取得はLambda実行ロールに担当させる方針とした。
+
+     Lambda実行ロールに対象Secretのみを取得できるIAMポリシーを追加した結果、LambdaからSecrets ManagerへのアクセスとGemini APIの認証に成功した。
+
+     これにより、操作主体によって異なるIAM権限を設定することの重要性と、最小権限の原則を理解した。
+
+     #### ② Terraformの設定値とシェルコマンドの混同
+
+     Terraformの設定値を誤ってBashコマンドとして実行し、command not foundが発生した。
+
+     設定ファイルの記述とシェルコマンドを混同したことが原因であり、terraform.tfvarsの設定値を確認した後、terraform validateによって構文と内部整合性を確認した。
+
+     - 動作の結果（Lambda のログなど）：
+
+     #### ① Gemini APIの単体確認
+
+     AWS側を変更する前に、curlを使用してGemini APIを直接呼び出した。
+
+     | 評価項目 | 結果 |
+     |---|---|
+     | HTTP Status | 200 |
+     | modelVersion | gemini-3.5-flash-lite |
+     | finishReason | STOP |
+     | 入力トークン数 | 9 |
+     | 出力トークン数 | 75 |
+     | 合計トークン数 | 84 |
+
+     「桃太郎の話を3行で教えて」という質問に対して、一般的な物語の内容に沿った回答が3行で生成されることを確認した。
+
+     AWSの構成変更前に外部APIを単体で確認することで、問題が発生した場合に、外部API側とAWS側のどちらに原因があるのかを切り分けられるようにした。
+
+     #### ② Terraformによる構成変更
+
+     変更対象ファイル：
+
+     - simplechat/lambda/index.py
+     - simplechat/terraform/lambda.tf
+     - simplechat/terraform/variables.tf
+     - simplechat/terraform/terraform.tfvars（Git管理対象外）
+
+     Pythonの構文検証、git diff --check、terraform fmt -check、terraform validateが成功することを確認した。
+
+     planの結果：
+
+     ```text
+     Plan: 1 to add, 1 to change, 0 to destroy.
+     ```
+
+     新規作成されたリソース：
+
+     ```text
+     aws_iam_role_policy.chat_lambda_gemini
+     ```
+
+     更新されたリソース：
+
+     ```text
+     aws_lambda_function.chat
+     ```
+
+     Lambda実行ロールへのSecret取得権限の追加と、Lambdaのコードおよび環境変数の更新のみが行われることを確認した。
+
+     applyの結果：
+
+     ```text
+     Apply complete! Resources: 1 added, 1 changed, 0 destroyed.
+     Apply exit code: 0
+     ```
+
+     #### ③ LambdaからGemini APIへの接続確認
+
+     Lambdaを直接呼び出した結果、以下の応答を確認した。
+
+     ```text
+     Application status: 200
+     Success: True
+     ```
+
+     質問：
+
+     桃太郎の話を3行で教えてください。
+
+     回答：
+
+     おばあさんが川から拾った桃から生まれた桃太郎が、犬・猿・キジを仲間にして鬼ヶ島へ向かいます。
+     道中で仲間たちと協力し、見事に悪い鬼たちを退治しました。
+     最後は宝物を持ち帰り、おじいさんやおばあさんと一緒に末永く幸せに暮らしました。
+
+     CloudWatch Logsから以下のログを確認した（必要な部分を抜粋）。
+
+     ```text
+     Using model: gemini-3.5-flash-lite
+
+     Gemini API key loaded from Secrets Manager
+
+     Calling Gemini generateContent API
+
+     Gemini response metadata: {"modelVersion": "gemini-3.5-flash-lite", "finishReason": "STOP", "usageMetadata": {"promptTokenCount": 11, "candidatesTokenCount": 78, "totalTokenCount": 89, "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 11}], "serviceTier": "standard"}}
+     ```
+
+     実測値：
+
+     | 評価項目 | 結果 |
+     |---|---:|
+     | Lambda Duration | 3840.26 ms |
+     | Init Duration | 372.57 ms |
+     | Billed Duration | 4213 ms |
+     | 入力トークン数 | 11 |
+     | 出力トークン数 | 78 |
+     | 合計トークン数 | 89 |
+     | 最大使用メモリ | 91 MB |
+
+     #### ④ 会話履歴の検証
+
+     1回目の質問：
+
+     私の好きな果物はりんごです。
+
+     2回目の質問：
+
+     私の好きな果物は何ですか？
+
+     2回目のリクエストには、1回目のレスポンスに含まれるconversationHistoryを設定した。
+
+     回答：
+
+     あなたの好きな果物は「りんご」です！
+     先ほど教えていただきましたよ。
+
+     検証結果：
+
+     ```text
+     PASS: Conversation context retained
+     ```
+
+     既存アプリケーションの会話履歴形式を維持したまま、Gemini APIへのrole変換と複数ターンの会話が正しく機能することを確認した。
+
+     #### ⑤ 異常系の検証
+
+     空文字のメッセージを送信した結果：
+
+     ```text
+     Lambda Invoke StatusCode: 200
+     Application statusCode: 400
+     success: false
+     error: message must be a non-empty string
+     ```
+
+     既存の入力検証処理がGemini API対応後も正常に機能することを確認した。
+
+     Lambdaの呼び出し自体の成功と、アプリケーションとしての正常・異常判定を分離して評価する必要があることを理解した。
+
+     #### ⑥ ブラウザ経由のEnd-to-End検証
+
+     ブラウザからCloudFront経由でチャットアプリケーションにアクセスし、Cognitoによる認証後に質問を送信した。
+
+     CloudWatch Logsから、バックエンドでGemini APIが使用されていることを確認した。
+
+     ```text
+     Using model: gemini-3.5-flash-lite
+     ```
+
+     | 評価項目 | 実測結果 |
+     |---|---|
+     | modelVersion | gemini-3.5-flash-lite |
+     | finishReason | STOP |
+     | 入力トークン数 | 13 |
+     | 出力トークン数 | 80 |
+     | 合計トークン数 | 93 |
+     | Lambda Duration | 946.06 ms |
+     | Billed Duration | 947 ms |
+     | 最大使用メモリ | 92 MB |
+
+     フロントエンドや認証機構を変更することなく、バックエンドのLLMをBedrockからGeminiに切り替えられることを確認した。
+
+     #### ⑦ 初回実行と後続実行の比較
+
+     | 実行条件 | Lambda Duration |
+     |---|---:|
+     | 初回実行 | 3840.26 ms |
+     | 会話履歴検証 Turn 1 | 1636.81 ms |
+     | 会話履歴検証 Turn 2 | 813.39 ms |
+     | ブラウザ経由 | 946.06 ms |
+     | 不正入力 | 14.37 ms |
+
+     後続の正常系3回の平均実行時間は1132.09 msであり、初回実行と比較して約70.5%短かった。
+
+     また、初回実行時のCloudWatch Logsのタイムスタンプから、Secret取得関連処理とGemini API呼び出し関連処理の時間を概算した。
+
+     | 処理 | 概算時間 |
+     |---|---:|
+     | Secret取得関連処理 | 2241 ms |
+     | Gemini API呼び出し・応答解析 | 1577 ms |
+     | その他 | 約22 ms |
+
+     APIキーのキャッシュによってSecrets Managerへの繰り返しアクセスを省略できる設計としているが、質問内容や出力トークン数も異なるため、今回の実行時間の差をキャッシュ単独の効果として定量化することはできない。
+
+     また、不正入力の場合は14.37 msで処理が終了した。LLMを呼び出す前に入力検証を行うことは、不必要な推論費用や処理時間の抑制にも有効であると考えた。
+
+     #### ⑧ 考察
+
+     今回の実装では、外部LLM APIとのインターフェースの違いをLambda内部で吸収することによって、フロントエンドや認証システムを変更せずに接続先を切り替えることができた。
+
+     また、StudentロールによるSecretの読み出しは拒否される一方、対象Secretへのアクセス権限を付与したLambda実行ロールからは正常にAPIキーを取得できた。
+
+     この結果から、APIキーを安全に管理するためには、秘密情報をソースコードから分離するだけでなく、アクセス主体とアクセス対象を限定することが重要であると理解した。
+
+     さらに、実行ログからSecret取得関連処理も応答時間に影響することが分かった。実行環境内でのキャッシュは性能改善に有効と考えられる一方、APIキーのローテーションに対応するためには、キャッシュの有効期限や再取得条件の設計も必要になると考えた。
+
+     なお、今回の検証は外部API接続、認証、インターフェース互換性の確認を目的としており、モデル間の性能や回答品質の統計的な比較は行っていない。
+
+     また、GeminiのthoughtSignatureなど、既存のテキスト会話形式に含まれない情報は保持しない実装とした。今回の複数ターン検証では問題が発生しなかったが、より複雑なツール呼び出しや長い会話履歴への対応については追加検証が必要である。
+
 - 元に戻した結果（発展2 に進む場合。plan の最後の行と、ログの `Using model:`）：
+
+     発展2に進むため、Gemini API連携の実装差分をGitパッチとして保存した後、変更した3ファイルを発展1開始前のコミットから復元した。
+
+     保存したパッチの変更規模：
+
+     ```text
+     3 files changed, 205 insertions(+), 42 deletions(-)
+     ```
+
+     terraform.tfvarsについてもmodel_idをNova Liteへ戻し、変更前に保存したファイルと完全に一致することをcmpコマンドで確認した。
+
+     ```text
+     PASS: Configuration matches original baseline
+     ```
+
+     復元時のplanの結果：
+
+     ```text
+     Plan: 0 to add, 1 to change, 1 to destroy.
+     ```
+
+     変更対象：
+
+     ```text
+     aws_lambda_function.chat
+     ```
+
+     削除対象：
+
+     ```text
+     aws_iam_role_policy.chat_lambda_gemini
+     ```
+
+     Lambdaのソースコードのハッシュ値が変更前の値に戻ること、MODEL_IDがNova Liteに戻ること、GEMINI_SECRET_ARNが削除されることを確認した。
+
+     復元時のapplyの結果：
+
+     ```text
+     Apply complete! Resources: 0 added, 1 changed, 1 destroyed.
+     Apply exit code: 0
+     ```
+
+     Lambdaの更新は14秒、Gemini用IAMポリシーの削除は1秒で完了した。
+
+     復元後に「Hello」という質問でLambdaを直接呼び出し、正常に応答することを確認した。
+
+     | 評価項目 | 実測結果 |
+     |---|---|
+     | Lambda Invoke StatusCode | 200 |
+     | Application statusCode | 200 |
+     | success | true |
+     | 入力トークン数 | 1 |
+     | 出力トークン数 | 31 |
+     | 合計トークン数 | 32 |
+     | stopReason | end_turn |
+     | Lambda Duration | 2740.61 ms |
+     | Init Duration | 359.42 ms |
+     | Billed Duration | 3101 ms |
+     | 最大使用メモリ | 90 MB |
+
+     CloudWatch Logsにおいて、実際の使用モデルがNova Liteに戻っていることを確認した。
+
+     ```text
+     Using model: us.amazon.nova-lite-v1:0
+     ```
+
+     最後にterraform plan -detailed-exitcodeを実行し、Terraform管理下のインフラ構成と設定ファイルに差分がないことを確認した。
+
+     ```text
+     No changes. Your infrastructure matches the configuration.
+     Exit code: 0
+     ```
+
+     以上より、ソースコード、設定ファイル、Terraform管理下のインフラ構成、および実行時の正常性の観点から、Baselineへの復元が完了したと判断した。
+
+     なお、AWS CLIで作成したSecrets ManagerのSecretはTerraform管理外のリソースであるため、今回の復元では削除していない。全課題終了後の片付け時に別途削除する。
 
 ### 発展2 の記録
 
