@@ -1,0 +1,60 @@
+name: 品質ゲート
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      PYDANTIC_AI_NO_BANNER: "1"
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: uv を入れて、依存パッケージをそろえる
+        run: |
+          pipx install uv
+          uv sync --frozen
+
+      - name: 段階0（テスト。APIキー不要）
+        run: |
+          set -o pipefail
+          mkdir -p evidence
+          uv run python -m app.gate \
+            --stage 0 --no-record \
+            2>&1 | tee evidence/stage0.log
+
+      - name: APIキーの設定確認
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "::error::GEMINI_API_KEY is not configured. Stage 1 cannot be evaluated."
+            exit 1
+          fi
+
+      - name: 段階1（退行ケース。3回反復）
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          AIE_MODEL: gemini-3.5-flash-lite
+        run: |
+          set -o pipefail
+          uv run python -m app.gate \
+            --repeat 3 --no-record \
+            2>&1 | tee evidence/stage1.log
+
+      - name: 評価Evidenceの保存
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-gate-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 30
