@@ -77,9 +77,27 @@ def test_search_error_is_detected(monkeypatch):
 def test_fingerprint_detects_instruction_change(monkeypatch):
     config = gate.load_gate_config()
     before = gate.fingerprint(agent_module, config)
-    monkeypatch.setattr(agent_module, "INSTRUCTIONS", agent_module.INSTRUCTIONS + "- 口調はていねいにする。\n")
+    monkeypatch.setattr(
+        agent_module,
+        "BASIC_RAG_INSTRUCTIONS",
+        agent_module.BASIC_RAG_INSTRUCTIONS + "- 口調はていねいにする。\n",
+    )
     after = gate.fingerprint(agent_module, config)
     assert gate.changed_categories(after, before) == ["指示"]
+
+
+def test_fingerprint_matches_instructions_used_by_default_agent():
+    observed_instructions = []
+
+    def respond(messages, info):
+        observed_instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart("確認しました")])
+
+    agent_module.agent.run_sync("テスト", model=FunctionModel(respond))
+    fingerprint = gate.fingerprint(agent_module, gate.load_gate_config())
+
+    assert observed_instructions == [agent_module.BASIC_RAG_INSTRUCTIONS]
+    assert fingerprint["instructions_sha"] == gate.sha(observed_instructions[0])
 
 
 def test_regression_cases_are_well_formed():

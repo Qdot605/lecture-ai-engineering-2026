@@ -113,7 +113,7 @@ def fingerprint(agent_module, config: dict) -> dict:
     index = app_config.RAG_DB
     return {
         "model": app_config.MODEL,
-        "instructions_sha": sha(agent_module.INSTRUCTIONS),
+        "instructions_sha": sha(agent_module.BASIC_RAG_INSTRUCTIONS),
         "tools_sha": sha(json.dumps(tools, ensure_ascii=False, sort_keys=True)),
         "index_sha": sha(index.read_bytes()) if index.exists() else "なし",
         "embedding_model": f"{app_config.EMBEDDING_MODEL} ({app_config.EMBEDDING_DIMENSIONS}次元)",

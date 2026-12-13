@@ -45,7 +45,7 @@ INSTRUCTIONS = """\
 BASIC_RAG_INSTRUCTIONS = (
     INSTRUCTIONS
     + "- 講義資料の具体的な内容を聞かれたら search_materials を使い、取得した本文を根拠に答える。\n"
-)
+).rstrip()
 
 TREE_INSTRUCTIONS = """\
 あなたはAIエンジニアリング講座（AIE2026）の学習支援エージェントです。
