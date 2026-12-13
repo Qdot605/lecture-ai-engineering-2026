@@ -16,6 +16,7 @@ LLM による採点は使わない。安い検査から順に走らせる、と�
 
 import argparse
 import hashlib
+import inspect
 import json
 import re
 import statistics
@@ -34,7 +35,15 @@ EXPERIMENT = "lec08-gate"
 
 # 回答の中の出典「第N回・PDF p.N」。N（回）を取り出す
 CITATION = re.compile(r"第\s*(\d+)\s*回\s*[・･、,]?\s*PDF\s*p\.?\s*\d+")
-CHECK_NAMES = {"citation": "出典", "searched": "検索", "no_search_error": "検索エラーなし", "expected_lecture": "根拠の回"}
+CITATION_PAGE = re.compile(r"第\s*(\d+)\s*回\s*[・･、,]?\s*PDF\s*p\.?\s*(\d+)")
+CITATION_CONTINUATION = re.compile(r"\s*[,、]\s*p\.?\s*(\d+)")
+CHECK_NAMES = {
+    "citation": "出典",
+    "citation_validity": "出典ページの妥当性",
+    "searched": "検索",
+    "no_search_error": "検索エラーなし",
+    "expected_lecture": "根拠の回",
+}
 
 # 答えを決めるもの（モデル・指示・参照データ・行動・物差し）と、run に記録する項目の対応
 CATEGORIES = {
@@ -43,6 +52,7 @@ CATEGORIES = {
     "参照データ": ["index_sha", "embedding_model", "rag_top_k"],
     "行動（ツール）": ["tools_sha"],
     "物差し（評価セット）": ["eval_set", "eval_set_sha"],
+    "評価ルール": ["evaluation_rules_sha"],
 }
 
 
@@ -116,6 +126,7 @@ def fingerprint(agent_module, config: dict) -> dict:
         "instructions_sha": sha(agent_module.BASIC_RAG_INSTRUCTIONS),
         "tools_sha": sha(json.dumps(tools, ensure_ascii=False, sort_keys=True)),
         "index_sha": sha(index.read_bytes()) if index.exists() else "なし",
+        "evaluation_rules_sha": evaluation_rules_sha(),
         "embedding_model": f"{app_config.EMBEDDING_MODEL} ({app_config.EMBEDDING_DIMENSIONS}次元)",
         "rag_top_k": app_config.RAG_TOP_K,
         "eval_set": f"{config['eval_set']} {config['eval_set_version']}",
@@ -157,13 +168,39 @@ def check_answer(answer: str, called: list[str], search_errors: list[str], expec
     retrieved は、検索で取得したページの (回, ページ) の集まり。例: {(2, 51), (2, 52)}
     """
     cited = {int(n) for n in CITATION.findall(answer)}
-    # TODO(第8回 宿題・実装): 回答に書いたページが retrieved に含まれるかを確かめるルールを足そう
+    cited_pages = extract_cited_pages(answer)
     return {
         "citation": bool(cited),
+        "citation_validity": bool(cited_pages) and cited_pages <= retrieved,
         "searched": "search_materials" in called,
         "no_search_error": not search_errors,
         "expected_lecture": expect_lecture in cited,
     }
+
+
+def extract_cited_pages(answer: str) -> set[tuple[int, int]]:
+    """回答から（講義回, PDFページ）の引用をすべて取り出す。"""
+    cited_pages = set()
+    for match in CITATION_PAGE.finditer(answer):
+        lecture = int(match.group(1))
+        cited_pages.add((lecture, int(match.group(2))))
+        cursor = match.end()
+        while continuation := CITATION_CONTINUATION.match(answer, cursor):
+            cited_pages.add((lecture, int(continuation.group(1))))
+            cursor = continuation.end()
+    return cited_pages
+
+
+def evaluation_rules_sha() -> str:
+    """判定コード・引用パーサー・ゲート設定の指紋。"""
+    source = "\n".join((
+        CITATION.pattern,
+        CITATION_PAGE.pattern,
+        CITATION_CONTINUATION.pattern,
+        inspect.getsource(extract_cited_pages),
+        inspect.getsource(check_answer),
+    )).encode("utf-8")
+    return sha(source + GATE_CONFIG.read_bytes())
 
 
 def run_case(agent, case: dict, model) -> dict:
@@ -246,6 +283,7 @@ def summarize(rounds: list[list[dict]]) -> dict:
     metrics = {
         "pass_rate": statistics.mean(r["passed"] for r in flat),
         "citation_rate": rate("citation"),
+        "citation_validity_rate": rate("citation_validity"),
         "expected_lecture_rate": rate("expected_lecture"),
         "search_error_rate": 1 - rate("no_search_error"),
         "requests_per_question": per_question("requests"),
@@ -262,9 +300,12 @@ def summarize(rounds: list[list[dict]]) -> dict:
         metrics["cost_usd"] = sum(costs)
     if len(rounds) > 1:
         # 回ごとの値のばらつき（標準偏差）。1回の点数ではなく、分布で記録する
-        for key in ("pass_rate", "citation_rate"):
-            per_round = [statistics.mean(r["passed"] if key == "pass_rate" else r["checks"]["citation"]
-                                         for r in one_round) for one_round in rounds]
+        for key, check_key in (("pass_rate", None), ("citation_rate", "citation"),
+                               ("citation_validity_rate", "citation_validity")):
+            per_round = [statistics.mean(
+                r["passed"] if check_key is None else r["checks"][check_key]
+                for r in one_round
+            ) for one_round in rounds]
             metrics[f"{key}_std"] = statistics.stdev(per_round)
     return metrics
 
@@ -272,6 +313,7 @@ def summarize(rounds: list[list[dict]]) -> dict:
 def print_summary(metrics: dict, baseline: dict | None) -> None:
     print("[集計]")
     labels = [("pass_rate", "退行ケースの合格率"), ("citation_rate", "出典付与率"),
+              ("citation_validity_rate", "出典ページの妥当性"),
               ("search_error_rate", "検索エラーの割合"), ("requests_per_question", "1回の質問のモデル応答")]
     for key, label in labels:
         value = metrics[key]
